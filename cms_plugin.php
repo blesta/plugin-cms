@@ -169,6 +169,42 @@ class CmsPlugin extends Plugin
                 // Add "content_type" column to the cms_pages table
                 $this->Record->setField('content_type', ['type'=>'enum', 'size'=>"'text','wysiwyg','md'"])->alter('cms_pages');
             }
+
+            // Upgrade to v4.0.2
+            if (version_compare($current_version, '4.0.2', '<')) {
+                $this->grantPermissions(['cms.admin_main']);
+            }
+        }
+    }
+
+    /**
+     * Grants the given new permissions to every staff group of the companies the plugin is installed under,
+     * since those groups could access the controllers before the permissions existed. Groups that already
+     * have an access rule for a permission are left as is
+     *
+     * @param array $aliases The ACO aliases of the permissions to grant
+     */
+    private function grantPermissions(array $aliases)
+    {
+        Loader::loadComponents($this, ['Acl']);
+
+        $staff_groups = $this->Record->select(['staff_groups.id'])
+            ->from('staff_groups')
+            ->innerJoin('plugins', 'plugins.company_id', '=', 'staff_groups.company_id', false)
+            ->where('plugins.dir', '=', 'cms')
+            ->group('staff_groups.id')
+            ->fetchAll();
+
+        foreach ($staff_groups as $staff_group) {
+            $aro = 'staff_group_' . $staff_group->id;
+
+            foreach ($this->getPermissions() as $permission) {
+                $alias = $permission['alias'];
+
+                if (in_array($alias, $aliases) && !$this->Acl->getAccessList($aro, $alias)) {
+                    $this->Acl->allow($aro, $alias, $permission['action']);
+                }
+            }
         }
     }
 
@@ -215,6 +251,29 @@ class CmsPlugin extends Plugin
                 'uri' => 'plugin/cms/admin_main/index/',
                 'name' => 'CmsPlugin.nav_secondary_staff.index',
                 'options' => ['parent' => 'tools/']
+            ]
+        ];
+    }
+
+    /**
+     * Returns all permissions to be configured for this plugin (invoked after install(), upgrade(),
+     *  and uninstall(), overwrites all existing permissions)
+     *
+     * @return array A numerically indexed array containing:
+     *
+     *  - group_alias The alias of the permission group this permission belongs to
+     *  - name The name of this permission
+     *  - alias The ACO alias for this permission (i.e. the Class name to apply to)
+     *  - action The action this ACO may control (i.e. the Method name of the alias to control access for)
+     */
+    public function getPermissions()
+    {
+        return [
+            [
+                'group_alias' => 'admin_tools',
+                'name' => Language::_('CmsPlugin.permission.admin_main', true),
+                'alias' => 'cms.admin_main',
+                'action' => '*'
             ]
         ];
     }
