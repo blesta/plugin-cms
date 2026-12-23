@@ -14,3 +14,5 @@ $lang['CmsPlugin.description'] = "The CMS allows you to create additional pages 
 $lang['CmsPlugin.index.title'] = "Client Portal";
 
 $lang['CmsPlugin.nav_secondary_staff.index'] = 'CMS';
+
+$lang['CmsPlugin.permission.admin_main'] = 'CMS';
