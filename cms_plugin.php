@@ -30,6 +30,15 @@ class CmsPlugin extends Plugin
 
         Configure::load('cms', dirname(__FILE__) . DS . 'config' . DS);
 
+        // Remove any staff access left over from a previous installation
+        try {
+            $this->removeStaffPermissions($plugin_id);
+        } catch (Exception $e) {
+            // Error removing... no permission?
+            $this->Input->setErrors(['db'=> ['create'=>$e->getMessage()]]);
+            return;
+        }
+
         // Add the CMS tables, *IFF* not already added
         try {
             $this->Record->
@@ -169,7 +178,73 @@ class CmsPlugin extends Plugin
                 // Add "content_type" column to the cms_pages table
                 $this->Record->setField('content_type', ['type'=>'enum', 'size'=>"'text','wysiwyg','md'"])->alter('cms_pages');
             }
+
+            // Upgrade to v3.0.4, v4.0.2, or v4.1.1. The version is checked for each company, as they may differ
+            $this->addStaffPermissions();
         }
+    }
+
+    /**
+     * Sets the initial access to the CMS admin area for the staff groups of every company whose installed version
+     * of this plugin predates the staff permission. Staff groups that may install plugins are allowed access, all
+     * others are denied.
+     *
+     * The version stored for each company is used because the plugin manager only provides upgrade() with the version
+     * of the instance the upgrade was started from. It updates the stored versions once upgrade() has completed.
+     *
+     * Staff groups that already have an ACL entry for the CMS admin area, whether allowed or denied, are skipped
+     * so that access granted on install or set by an administrator is kept. This also makes it safe to run again,
+     * e.g. after an interrupted upgrade, as only the staff groups without an entry are set.
+     *
+     * The ACL is checked rather than the permission because the plugin manager registers the plugin's permissions
+     * before invoking upgrade(), so the permission existing does not indicate that access has been set. The ACL
+     * ignores requests to allow or deny access if the staff group or permission alias is not known to it.
+     */
+    private function addStaffPermissions()
+    {
+        Loader::loadComponents($this, ['Acl', 'Record']);
+
+        $staff_groups = $this->Record->select(['staff_groups.id', 'plugins.version'])->
+            from('staff_groups')->
+            innerJoin('plugins', 'plugins.company_id', '=', 'staff_groups.company_id', false)->
+            where('plugins.dir', '=', 'cms')->
+            fetchAll();
+
+        foreach ($staff_groups as $staff_group) {
+            if (!$this->predatesStaffPermission($staff_group->version)) {
+                continue;
+            }
+
+            $aro = 'staff_group_' . $staff_group->id;
+
+            // Keep any access that has already been set for this staff group
+            if ($this->Acl->getAccessList($aro, 'cms.admin_main')) {
+                continue;
+            }
+
+            // Explicitly deny access when not allowed, as is done when saving a staff group, so that the
+            // staff group is known to have been set
+            if ($this->Acl->check($aro, 'admin_company_plugins', 'install')) {
+                $this->Acl->allow($aro, 'cms.admin_main', '*');
+            } else {
+                $this->Acl->deny($aro, 'cms.admin_main', '*');
+            }
+        }
+    }
+
+    /**
+     * Determines whether the given version of this plugin predates the staff permission
+     *
+     * Each release line introduced the staff permission in its own version: v3.0.4, v4.0.2, and v4.1.1
+     *
+     * @param string $version The version of this plugin to check
+     * @return bool True if the version does not include the staff permission, false otherwise
+     */
+    private function predatesStaffPermission($version)
+    {
+        return version_compare($version, '3.0.4', '<')
+            || (version_compare($version, '4.0', '>=') && version_compare($version, '4.0.2', '<'))
+            || (version_compare($version, '4.1', '>=') && version_compare($version, '4.1.1', '<'));
     }
 
     /**
@@ -182,18 +257,48 @@ class CmsPlugin extends Plugin
     public function uninstall($plugin_id, $last_instance)
     {
         if (!isset($this->Record)) {
-            Loader::loadComponents($this, ['Record']);
+            Loader::loadComponents($this, ['Input', 'Record']);
         }
 
         // Remove all tables *IFF* no other company in the system is using this plugin
         if ($last_instance) {
             try {
-                $this->Record->drop('cms_pages');
+                $this->Record->drop('cms_pages', true);
             } catch (Exception $e) {
                 // Error dropping... no permission?
                 $this->Input->setErrors(['db'=> ['create'=>$e->getMessage()]]);
                 return;
             }
+        }
+
+        // Remove staff access to this plugin
+        try {
+            $this->removeStaffPermissions($plugin_id);
+        } catch (Exception $e) {
+            // Error removing... no permission?
+            $this->Input->setErrors(['db'=> ['create'=>$e->getMessage()]]);
+            return;
+        }
+    }
+
+    /**
+     * Removes all access to the CMS admin area from the staff groups of the company the given plugin belongs to,
+     * so that access from a previous installation is not carried over to a new one
+     *
+     * @param int $plugin_id The ID of the plugin being installed or uninstalled
+     */
+    private function removeStaffPermissions($plugin_id)
+    {
+        Loader::loadComponents($this, ['Acl', 'Record']);
+
+        $staff_groups = $this->Record->select(['staff_groups.id'])->
+            from('staff_groups')->
+            innerJoin('plugins', 'plugins.company_id', '=', 'staff_groups.company_id', false)->
+            where('plugins.id', '=', $plugin_id)->
+            fetchAll();
+
+        foreach ($staff_groups as $staff_group) {
+            $this->Acl->removeAcl('staff_group_' . $staff_group->id, 'cms.admin_main');
         }
     }
 
@@ -215,6 +320,29 @@ class CmsPlugin extends Plugin
                 'uri' => 'plugin/cms/admin_main/index/',
                 'name' => 'CmsPlugin.nav_secondary_staff.index',
                 'options' => ['parent' => 'tools/']
+            ]
+        ];
+    }
+
+    /**
+     * Returns all permissions to be configured for this plugin (invoked after install(), before
+     *  upgrade(), and after uninstall(), overwrites all existing permissions)
+     *
+     * @return array A numerically indexed array containing:
+     *
+     *  - group_alias The alias of the permission group this permission belongs to
+     *  - name The name of this permission
+     *  - alias The ACO alias for this permission (i.e. the Class name to apply to)
+     *  - action The action this ACO may control (i.e. the Method name of the alias to control access for)
+     */
+    public function getPermissions()
+    {
+        return [
+            [
+                'group_alias' => 'admin_tools',
+                'name' => Language::_('CmsPlugin.permission.admin_main', true),
+                'alias' => 'cms.admin_main',
+                'action' => '*'
             ]
         ];
     }
